@@ -1164,6 +1164,26 @@ class Payout(db.Model):
         )
 
         if isinstance(res, dict):
+            if res.get("unknown"):
+                result = res.get("result")
+                txids = result if isinstance(result, list) else ([result] if result else [])
+                app.logger.warning(
+                    f"[register_from_mkpayout] unknown outcome -> in progress {log_ctx}"
+                )
+                created = cls.add(
+                    {
+                        "dest": dest,
+                        "amount": amount,
+                        "callback_url": callback_url,
+                        "txids": txids,
+                    },
+                    crypto,
+                    external_id=external_id,
+                    store_id=store_id,
+                )
+                created.error = cls._format_mkpayout_error(res.get("error"))
+                db.session.commit()
+                return created
             if res.get("error"):
                 app.logger.warning(
                     f"[register_from_mkpayout] dict with error -> add_failed {log_ctx} error={res['error']}"
@@ -1175,6 +1195,7 @@ class Payout(db.Model):
                     error=res["error"],
                     callback_url=callback_url,
                     external_id=external_id,
+                    store_id=store_id,
                 )
             task_id = res.get("task_id")
             result = res.get("result")
@@ -1212,6 +1233,7 @@ class Payout(db.Model):
                 error=res,
                 callback_url=callback_url,
                 external_id=external_id,
+                store_id=store_id,
             )
 
         app.logger.error(
@@ -1321,9 +1343,61 @@ class BitcoinLightningStoreWallet(db.Model):
     store_id = db.Column(db.Integer, db.ForeignKey("store.id"), primary_key=True)
     user_id = db.Column(db.String, nullable=False)
     wallet_id = db.Column(db.String, nullable=False)
-    admin_key = db.Column(db.Text, nullable=False)
-    invoice_key = db.Column(db.Text, nullable=False)
+    _admin_key = db.Column("admin_key", db.Text, nullable=False)
+    _invoice_key = db.Column("invoice_key", db.Text, nullable=False)
     lnurl = db.Column(db.Text)
+
+    @staticmethod
+    def secret_is_sealed(value) -> bool:
+        if not isinstance(value, str) or len(value) < 16:
+            return False
+        try:
+            raw = base64.urlsafe_b64decode(value.encode())
+        except Exception:
+            return False
+        return raw.startswith(b"gAAAA")
+
+    @classmethod
+    def seal_secret(cls, value):
+        if not value or cls.secret_is_sealed(value):
+            return value
+        from shkeeper.wallet_encryption import wallet_encryption
+
+        return wallet_encryption.encrypt_text(value)
+
+    @classmethod
+    def open_secret(cls, value):
+        if not value or not cls.secret_is_sealed(value):
+            return value
+        from shkeeper.wallet_encryption import wallet_encryption
+
+        return wallet_encryption.decrypt_text(value)
+
+    @property
+    def admin_key(self):
+        return self.open_secret(self._admin_key)
+
+    @admin_key.setter
+    def admin_key(self, value):
+        self._admin_key = self.seal_secret(value)
+
+    @property
+    def invoice_key(self):
+        return self.open_secret(self._invoice_key)
+
+    @invoice_key.setter
+    def invoice_key(self, value):
+        self._invoice_key = self.seal_secret(value)
+
+    def ensure_keys_sealed(self) -> bool:
+        changed = False
+        if self._admin_key and not self.secret_is_sealed(self._admin_key):
+            self.admin_key = self.admin_key
+            changed = True
+        if self._invoice_key and not self.secret_is_sealed(self._invoice_key):
+            self.invoice_key = self.invoice_key
+            changed = True
+        return changed
 
 
 class BitcoinLightningInvoice(db.Model):
