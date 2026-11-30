@@ -20,6 +20,45 @@ from shkeeper.utils import format_decimal, remove_exponent
 from shkeeper.wallet_encryption import wallet_encryption
 
 
+# TEMP test server only. The saved LNURL points at https://lnbits.local, which
+# does not resolve in the cluster. Remove this before production.
+_LNURL_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+
+def _decode_lnurl(lnurl: str) -> str:
+    text = (lnurl or "").strip().lower()
+    pos = text.rfind("1")
+    data = [ _LNURL_CHARSET.find(char) for char in text[pos + 1 :] ]
+    if pos < 1 or any(value < 0 for value in data):
+        raise ValueError("Invalid LNURL")
+    acc = bits = 0
+    out = bytearray()
+    for value in data[:-6]:
+        acc = (acc << 5) | value
+        bits += 5
+        while bits >= 8:
+            bits -= 8
+            out.append((acc >> bits) & 255)
+    return out.decode()
+
+
+def _test_lnurl_headers() -> dict:
+    # LNbits rejects http://lightning-lnbits:9000 as an LNURL host.
+    return {
+        "Accept": "application/json",
+        "X-Forwarded-Proto": "https",
+        "X-Forwarded-Host": "lnbits.local",
+    }
+
+
+def _rewrite_test_lnurl(url: str, lnbits_url: str) -> str:
+    base = (lnbits_url or "").rstrip("/")
+    for prefix in ("https://lnbits.local", "http://lnbits.local"):
+        if url.startswith(prefix):
+            return base + url[len(prefix) :]
+    return url
+
+
 def _lnurl_callback_with_amount(callback: str, amount) -> str:
     parts = urlsplit(callback)
     query = parse_qsl(parts.query, keep_blank_values=True)
@@ -1346,7 +1385,9 @@ class BitcoinLightning(Crypto):
         callback_url = _lnurl_callback_with_amount(lnurl_info["callback"], amount)
         app.logger.debug(f"Requesting payment request from: {callback_url}")
         lnurl_pr_info = requests.get(
-            callback_url, timeout=self.LIGHTNING_REQUESTS_TIMEOUT
+            callback_url,
+            headers=_test_lnurl_headers(),
+            timeout=self.LIGHTNING_REQUESTS_TIMEOUT,
         ).json()
         app.logger.debug(f"Payment request response: {lnurl_pr_info}")
         invoice = lnurl_pr_info.get("pr") if isinstance(lnurl_pr_info, dict) else None
@@ -1359,6 +1400,38 @@ class BitcoinLightning(Crypto):
             raise RuntimeError(reason or "LNURL callback did not return an invoice")
         return invoice, lnurl_info
 
+    def _test_lnurl_bounds(self, link_id: str):
+        try:
+            response = requests.get(
+                f"{self.LNBITS_URL}/lnurlp/api/v1/links",
+                headers={"X-Api-Key": self.lnbits_admin_apikey.strip()},
+                timeout=self.LIGHTNING_REQUESTS_TIMEOUT,
+            )
+            rows = response.json() if response.ok else []
+            if isinstance(rows, dict):
+                rows = rows.get("data") or []
+            for row in rows or []:
+                if row.get("id") == link_id:
+                    return int(row["min"]) * 1000, int(row["max"]) * 1000
+        except Exception as exc:
+            app.logger.warning("LNURL link lookup failed: %s", exc)
+        return 1_000, 100_000_000_000
+
+    def _fetch_test_lnurl(self, lnurl: str) -> dict:
+        # The public /lnurlp/{id} URL returns 400 for an internal host.
+        # Ask LNbits for the invoice on the callback directly.
+        decoded = _decode_lnurl(lnurl)
+        link_id = urlsplit(decoded).path.rstrip("/").split("/")[-1]
+        if not link_id:
+            raise RuntimeError(f"LNURL did not contain a link id: {decoded}")
+        minimum, maximum = self._test_lnurl_bounds(link_id)
+        return {
+            "tag": "payRequest",
+            "callback": f"{self.LNBITS_URL}/lnurlp/api/v1/lnurl/cb/{link_id}",
+            "minSendable": minimum,
+            "maxSendable": maximum,
+        }
+
     def lnurl_to_pr(self, destination, amount=None):
         app.logger.debug(
             f"lnurl_to_pr called with destination={destination}, amount={amount}"
@@ -1367,6 +1440,8 @@ class BitcoinLightning(Crypto):
         if self._is_lightning_address(destination):
             lnurl_info = self._resolve_lightning_address(destination)
             return self._pay_request_from_lnurl(lnurl_info, amount)
+        if destination.lower().startswith("lnurl"):
+            return self._pay_request_from_lnurl(self._fetch_test_lnurl(destination), amount)
         try:
             app.logger.debug(f"Decoding LNURL: {destination}")
             lnurl_info = self.lnbits_decode_lnurl(destination)
